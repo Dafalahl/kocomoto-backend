@@ -130,7 +130,12 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
             pts = _contour_to_mm(contours[i], cx, cy, scale)
             p = Polygon(pts).buffer(0)
             if not p.is_empty and p.area > 0:
-                lens_polys.append(p)
+                # Use convex hull so temple tips visible behind clear lenses are cleanly cut out
+                hull = p.convex_hull
+                if hull.geom_type == "Polygon" and hull.area > 0:
+                    lens_polys.append(hull)
+                else:
+                    lens_polys.append(p)
         lens_polys.sort(key=lambda p: p.centroid.x)
 
     if len(lens_polys) < 2:
@@ -299,7 +304,9 @@ def _clean_temple_mask(mask_side: np.ndarray) -> tuple[np.ndarray, bool, tuple[i
     smooth_thick = _smooth_1d(interp_thick, med_win, avg_win)
 
     clean = np.zeros_like(sub)
-    for col in range(sw):
+    # Trim the very front ~6% belonging to the vertical front frame rim
+    trim_front = int(sw * 0.06)
+    for col in range(trim_front, sw):
         top = int(round(smooth_tops[col]))
         bot = int(round(smooth_tops[col] + smooth_thick[col]))
         top = max(0, min(sh - 1, top))
