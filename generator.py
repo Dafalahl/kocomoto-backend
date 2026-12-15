@@ -68,7 +68,9 @@ LENS_THICKNESS_MM = 1.5
 TEMPLE_THICKNESS_MM = 3.0
 
 
-def _contour_to_mm(cnt: np.ndarray, cx: float, cy: float, scale: float) -> list[tuple[float, float]]:
+def _contour_to_mm(
+    cnt: np.ndarray, cx: float, cy: float, scale: float
+) -> list[tuple[float, float]]:
     approx = cv2.approxPolyDP(cnt, 1.0, True)
     pts = approx.reshape(-1, 2)
     return [((float(x) - cx) * scale, -(float(y) - cy) * scale) for x, y in pts]
@@ -76,11 +78,13 @@ def _contour_to_mm(cnt: np.ndarray, cx: float, cy: float, scale: float) -> list[
 
 def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict:
     import trimesh
+    from shapely import affinity
     from shapely.geometry import Point, Polygon
     from shapely.ops import unary_union
-    from shapely import affinity
 
-    contours, hierarchy = cv2.findContours(mask_front, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    contours, hierarchy = cv2.findContours(
+        mask_front, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
+    )
     if not contours or hierarchy is None:
         raise ValueError("Tidak dapat menemukan bentuk kacamata pada foto depan.")
 
@@ -106,7 +110,6 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
     outer_pts = _contour_to_mm(outer_cnt, cx, cy, scale)
     outer_poly = Polygon(outer_pts).buffer(0)
 
-    # Find inner holes belonging to outer_idx
     hole_indices = [
         i
         for i in range(len(contours))
@@ -125,7 +128,9 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
         lens_polys.sort(key=lambda p: p.centroid.x)
 
     if len(lens_polys) < 2:
-        warnings.append("Lubang lensa tidak terdeteksi, memakai bentuk elips dari ukuran.")
+        warnings.append(
+            "Lubang lensa tidak terdeteksi, memakai bentuk elips dari ukuran."
+        )
         lw = float(dims["lens_width_mm"])
         lh = float(dims["lens_height_mm"])
         bw = float(dims["bridge_width_mm"])
@@ -139,7 +144,11 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
         for lp in lens_polys:
             minx, _, maxx, _ = lp.bounds
             detected_lw = maxx - minx
-            if abs(detected_lw - float(dims["lens_width_mm"])) / float(dims["lens_width_mm"]) > 0.15:
+            if (
+                abs(detected_lw - float(dims["lens_width_mm"]))
+                / float(dims["lens_width_mm"])
+                > 0.15
+            ):
                 warnings.append("Lebar lensa terdeteksi berbeda >15% dari input ukuran.")
                 break
 
@@ -147,15 +156,17 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
     if frame_poly.is_empty:
         frame_poly = outer_poly
 
-    # Shift Y origin to average lens center Y
     avg_lens_y = float(np.mean([p.centroid.y for p in lens_polys]))
     frame_poly = affinity.translate(frame_poly, yoff=-avg_lens_y)
     lens_polys = [affinity.translate(p, yoff=-avg_lens_y) for p in lens_polys]
 
-    # Handle MultiPolygon by taking largest or unioning meshes
     def _extrude(poly, height: float):
         if poly.geom_type == "MultiPolygon":
-            meshes = [trimesh.creation.extrude_polygon(g, height) for g in poly.geoms if g.area > 1.0]
+            meshes = [
+                trimesh.creation.extrude_polygon(g, height)
+                for g in poly.geoms
+                if g.area > 1.0
+            ]
             return trimesh.util.concatenate(meshes)
         return trimesh.creation.extrude_polygon(poly, height)
 
@@ -163,10 +174,14 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
     frame_mesh.apply_translation([0, 0, -FRAME_THICKNESS_MM])
 
     lens_left = _extrude(lens_polys[0], LENS_THICKNESS_MM)
-    lens_left.apply_translation([0, 0, -FRAME_THICKNESS_MM / 2.0 - LENS_THICKNESS_MM / 2.0])
+    lens_left.apply_translation(
+        [0, 0, -FRAME_THICKNESS_MM / 2.0 - LENS_THICKNESS_MM / 2.0]
+    )
 
     lens_right = _extrude(lens_polys[1], LENS_THICKNESS_MM)
-    lens_right.apply_translation([0, 0, -FRAME_THICKNESS_MM / 2.0 - LENS_THICKNESS_MM / 2.0])
+    lens_right.apply_translation(
+        [0, 0, -FRAME_THICKNESS_MM / 2.0 - LENS_THICKNESS_MM / 2.0]
+    )
 
     top_y = float(frame_poly.bounds[3])
 
@@ -182,13 +197,102 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
     }
 
 
+def _clean_temple_mask(mask_side: np.ndarray) -> tuple[np.ndarray, bool, tuple[int, int, int, int]]:
+    """
+    Normalize side mask so the front hinge is on the left, strip the tall vertical
+    front rim and any lower second-temple overlap, and return (clean_mask, flipped, crop_bbox).
+    """
+    ys, xs = np.where(mask_side > 0)
+    if len(xs) == 0:
+        raise ValueError("Tidak dapat menemukan bentuk gagang pada foto samping.")
+
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        raise ValueError("Lebar gagang pada foto samping tidak valid.")
+
+    slice_w = max(1, int(w * 0.15))
+    left_slice = mask_side[y0:y1, x0 : x0 + slice_w]
+    right_slice = mask_side[y0:y1, x1 - slice_w : x1]
+    left_h = int(np.sum(np.any(left_slice > 0, axis=1)))
+    right_h = int(np.sum(np.any(right_slice > 0, axis=1)))
+    flipped = right_h > left_h
+
+    oriented = np.fliplr(mask_side) if flipped else mask_side.copy()
+    ys, xs = np.where(oriented > 0)
+    x0, x1 = int(xs.min()), int(xs.max()) + 1
+    y0, y1 = int(ys.min()), int(ys.max()) + 1
+    sub = oriented[y0:y1, x0:x1]
+    sh, sw = sub.shape
+
+    # Extract topmost vertical run per column to avoid lower far-temple overlap
+    top_runs: list[tuple[int, int] | None] = [None] * sw
+    mid_heights: list[int] = []
+    hinge_tops: list[int] = []
+
+    for col in range(sw):
+        col_ys = np.where(sub[:, col] > 0)[0]
+        if len(col_ys) == 0:
+            continue
+        # Find where the first contiguous vertical run ends
+        splits = np.where(np.diff(col_ys) > 2)[0]
+        r_top = int(col_ys[0])
+        r_bot = int(col_ys[splits[0]]) if len(splits) > 0 else int(col_ys[-1])
+        top_runs[col] = (r_top, r_bot)
+        if int(sw * 0.20) <= col <= int(sw * 0.80):
+            mid_heights.append(r_bot - r_top + 1)
+        if int(sw * 0.16) <= col <= int(sw * 0.30):
+            hinge_tops.append(r_top)
+
+    raw_arm_h = float(np.median(mid_heights)) if mid_heights else float(sh * 0.12)
+    # Clamp arm height to realistic temple thickness (at most 22% of side-view height)
+    arm_h = float(np.clip(raw_arm_h, max(3.0, sh * 0.04), max(8.0, sh * 0.22)))
+    hinge_y = float(np.median(hinge_tops)) if hinge_tops else 0.0
+
+    clean = np.zeros_like(sub)
+    front_zone = int(sw * 0.18)
+    for col in range(sw):
+        run = top_runs[col]
+        if run is None:
+            continue
+        r_top, r_bot = run
+        if col < front_zone:
+            # Clip tall vertical front rim down to the temple hinge height
+            top = int(max(r_top, hinge_y - arm_h * 0.25))
+            bot = int(min(r_bot, top + arm_h * 1.35))
+        else:
+            top = r_top
+            bot = int(min(r_bot, r_top + arm_h * 1.45))
+        top = max(0, min(sh - 1, top))
+        bot = max(top, min(sh - 1, bot))
+        clean[top : bot + 1, col] = 255
+
+    # Smooth horizontal continuity
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel)
+
+    # Re-crop tightly around the cleaned temple
+    c_ys, c_xs = np.where(clean > 0)
+    if len(c_xs) > 0:
+        cx0, cx1 = int(c_xs.min()), int(c_xs.max()) + 1
+        cy0, cy1 = int(c_ys.min()), int(c_ys.max()) + 1
+        clean = clean[cy0:cy1, cx0:cx1]
+        bbox = (x0 + cx0, y0 + cy0, cx1 - cx0, cy1 - cy0)
+    else:
+        bbox = (x0, y0, sw, sh)
+
+    return clean, flipped, bbox
+
+
 def build_temples(
     mask_side: np.ndarray, dims: dict, front_meta: dict, warnings: list[str]
-) -> tuple[dict, bool]:
+) -> tuple[dict, bool, tuple[int, int, int, int], np.ndarray]:
     import trimesh
     from shapely.geometry import Polygon
 
-    contours, _ = cv2.findContours(mask_side, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    clean_mask, flipped, crop_bbox = _clean_temple_mask(mask_side)
+    contours, _ = cv2.findContours(clean_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
     if not contours:
         raise ValueError("Tidak dapat menemukan bentuk gagang pada foto samping.")
 
@@ -201,23 +305,12 @@ def build_temples(
     if float(h_px) / float(w_px) > 0.6:
         warnings.append("Foto samping mungkin bukan tampak samping.")
 
-    # Determine which end is the front (hinge) by comparing max height in left 15% vs right 15%
-    slice_w = max(1, int(w_px * 0.15))
-    left_slice = mask_side[y_px : y_px + h_px, x_px : x_px + slice_w]
-    right_slice = mask_side[y_px : y_px + h_px, x_px + w_px - slice_w : x_px + w_px]
-
-    left_h = int(np.sum(np.any(left_slice > 0, axis=1)))
-    right_h = int(np.sum(np.any(right_slice > 0, axis=1)))
-    flipped = right_h > left_h
-
     pts_px = approx.reshape(-1, 2).astype(float)
-    if flipped:
-        pts_px[:, 0] = (x_px + w_px) - (pts_px[:, 0] - x_px)
-
     scale = float(dims["temple_length_mm"]) / float(w_px)
     x_front = float(x_px)
     y_top_px = float(y_px)
-    top_y = float(front_meta["top_y"])
+    # Align temple top slightly below front frame peak so it meets the endpiece cleanly
+    top_y = float(front_meta["top_y"]) - 2.0
 
     pts_mm = [
         ((float(px) - x_front) * scale, -(float(py) - y_top_px) * scale + top_y)
@@ -233,15 +326,24 @@ def build_temples(
 
     fw = float(dims["frame_width_mm"])
     temple_right = mesh.copy()
-    temple_right.apply_translation([fw / 2.0 - TEMPLE_THICKNESS_MM, 0, -FRAME_THICKNESS_MM * 0.5])
+    temple_right.apply_translation(
+        [fw / 2.0 - TEMPLE_THICKNESS_MM, 0, -FRAME_THICKNESS_MM * 0.5]
+    )
 
     temple_left = mesh.copy()
     temple_left.apply_translation([-fw / 2.0, 0, -FRAME_THICKNESS_MM * 0.5])
 
-    return {"temple_left": temple_left, "temple_right": temple_right}, flipped
+    return (
+        {"temple_left": temple_left, "temple_right": temple_right},
+        flipped,
+        crop_bbox,
+        clean_mask,
+    )
 
 
-def planar_uv(mesh, axis_u: int, axis_v: int, flip_v: bool = True) -> np.ndarray:
+def planar_uv(
+    mesh, axis_u: int, axis_v: int, flip_u: bool = False, flip_v: bool = False
+) -> np.ndarray:
     verts = mesh.vertices
     u = verts[:, axis_u]
     v = verts[:, axis_v]
@@ -249,12 +351,28 @@ def planar_uv(mesh, axis_u: int, axis_v: int, flip_v: bool = True) -> np.ndarray
     v_min, v_max = v.min(), v.max()
     u_norm = (u - u_min) / max(u_max - u_min, 1e-6)
     v_norm = (v - v_min) / max(v_max - v_min, 1e-6)
+    if flip_u:
+        u_norm = 1.0 - u_norm
     if flip_v:
         v_norm = 1.0 - v_norm
     return np.column_stack([u_norm, v_norm])
 
 
-def _fill_bg_with_dominant(rgba: Image.Image, mask: np.ndarray) -> Image.Image:
+def _is_clear_frame(rgba: Image.Image, mask: np.ndarray) -> bool:
+    """Detect crystal/clear/transparent acetate frame (high brightness + low saturation)."""
+    arr = np.array(rgba.convert("RGBA"))
+    fg_rgb = arr[mask > 0][:, :3]
+    if len(fg_rgb) == 0:
+        return False
+    hsv = cv2.cvtColor(fg_rgb.reshape(-1, 1, 3), cv2.COLOR_RGB2HSV).reshape(-1, 3)
+    med_s = float(np.median(hsv[:, 1]))
+    med_v = float(np.median(hsv[:, 2]))
+    return med_v >= 165.0 and med_s <= 48.0
+
+
+def _fill_bg_with_dominant(
+    rgba: Image.Image, mask: np.ndarray, translucent: bool = False
+) -> Image.Image:
     arr = np.array(rgba.convert("RGBA"))
     fg = arr[mask > 0][:, :3]
     if len(fg) > 0:
@@ -263,23 +381,47 @@ def _fill_bg_with_dominant(rgba: Image.Image, mask: np.ndarray) -> Image.Image:
         dom = np.array([30, 30, 30], dtype=np.uint8)
     rgb = arr[:, :, :3].copy()
     rgb[mask == 0] = dom
-    return Image.fromarray(rgb, mode="RGB")
+
+    if not translucent:
+        return Image.fromarray(rgb, mode="RGB")
+
+    # Crystal-clear acetate look: brighter parts more transparent, rim edges slightly more visible
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
+    alpha = np.clip((1.0 - gray * 0.55) * 180.0, 80.0, 165.0).astype(np.uint8)
+    rgba_out = np.dstack([rgb, alpha])
+    return Image.fromarray(rgba_out, mode="RGBA")
 
 
-def apply_texture(mesh, image_rgb: Image.Image, axis_u: int, axis_v: int):
+def apply_texture(
+    mesh,
+    image: Image.Image,
+    axis_u: int,
+    axis_v: int,
+    flip_u: bool = False,
+    flip_v: bool = False,
+    translucent: bool = False,
+):
     import trimesh
 
-    uv = planar_uv(mesh, axis_u, axis_v)
-    mat = trimesh.visual.material.PBRMaterial(
-        baseColorTexture=image_rgb, metallicFactor=0.1, roughnessFactor=0.5
-    )
+    uv = planar_uv(mesh, axis_u, axis_v, flip_u=flip_u, flip_v=flip_v)
+    if translucent:
+        mat = trimesh.visual.material.PBRMaterial(
+            baseColorTexture=image,
+            alphaMode="BLEND",
+            metallicFactor=0.05,
+            roughnessFactor=0.12,
+        )
+    else:
+        mat = trimesh.visual.material.PBRMaterial(
+            baseColorTexture=image, metallicFactor=0.1, roughnessFactor=0.45
+        )
     mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=mat)
 
 
 def apply_lens_material(mesh):
     import trimesh
 
-    uv = planar_uv(mesh, 0, 1)
+    uv = planar_uv(mesh, 0, 1, flip_u=False, flip_v=False)
     mat = trimesh.visual.material.PBRMaterial(
         baseColorFactor=[220, 230, 255, 50],
         alphaMode="BLEND",
@@ -311,25 +453,58 @@ def generate_glb(
     front_rgba = remove_bg(front_img)
     front_mask = get_mask(front_rgba)
     front_rgba, front_mask = crop_to_mask(front_rgba, front_mask)
-    front_rgb = _fill_bg_with_dominant(front_rgba, front_mask)
+    front_is_clear = _is_clear_frame(front_rgba, front_mask)
+    front_tex = _fill_bg_with_dominant(
+        front_rgba, front_mask, translucent=front_is_clear
+    )
 
     side_rgba = remove_bg(side_img)
     side_mask = get_mask(side_rgba)
-    side_rgba, side_mask = crop_to_mask(side_rgba, side_mask)
 
     front_parts = build_front(front_mask, dims, warnings)
-    temple_parts, flipped = build_temples(side_mask, dims, front_parts["meta"], warnings)
+    temple_parts, flipped, side_bbox, clean_side_mask = build_temples(
+        side_mask, dims, front_parts["meta"], warnings
+    )
 
-    if flipped:
-        side_rgba = side_rgba.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-        side_mask = np.fliplr(side_mask)
-    side_rgb = _fill_bg_with_dominant(side_rgba, side_mask)
+    oriented_side_rgba = (
+        side_rgba.transpose(Image.Transpose.FLIP_LEFT_RIGHT) if flipped else side_rgba
+    )
+    sx, sy, sw, sh = side_bbox
+    cropped_side_rgba = oriented_side_rgba.crop((sx, sy, sx + sw, sy + sh))
+    side_is_clear = _is_clear_frame(cropped_side_rgba, clean_side_mask)
+    side_tex = _fill_bg_with_dominant(
+        cropped_side_rgba, clean_side_mask, translucent=side_is_clear
+    )
 
-    apply_texture(front_parts["frame"], front_rgb, 0, 1)
+    apply_texture(
+        front_parts["frame"],
+        front_tex,
+        axis_u=0,
+        axis_v=1,
+        flip_u=False,
+        flip_v=False,
+        translucent=front_is_clear,
+    )
     apply_lens_material(front_parts["lens_left"])
     apply_lens_material(front_parts["lens_right"])
-    apply_texture(temple_parts["temple_left"], side_rgb, 2, 1)
-    apply_texture(temple_parts["temple_right"], side_rgb, 2, 1)
+    apply_texture(
+        temple_parts["temple_left"],
+        side_tex,
+        axis_u=2,
+        axis_v=1,
+        flip_u=True,
+        flip_v=False,
+        translucent=side_is_clear,
+    )
+    apply_texture(
+        temple_parts["temple_right"],
+        side_tex,
+        axis_u=2,
+        axis_v=1,
+        flip_u=True,
+        flip_v=False,
+        translucent=side_is_clear,
+    )
 
     scene = trimesh.Scene()
     for name in ("frame", "lens_left", "lens_right"):
