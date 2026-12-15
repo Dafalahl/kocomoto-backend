@@ -183,6 +183,13 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
 
     frame_mesh = _extrude(frame_poly, FRAME_THICKNESS_MM)
     frame_mesh.apply_translation([0, 0, -FRAME_THICKNESS_MM])
+    # Subdivide & gently round sharp 90-deg edges so Fresnel crystal rim highlights wrap smoothly
+    try:
+        frame_mesh = frame_mesh.subdivide()
+        trimesh.smoothing.filter_taubin(frame_mesh, lamb=0.45, nu=-0.46, iterations=4)
+        frame_mesh.fix_normals()
+    except Exception:
+        pass
 
     lens_left = _extrude(lens_polys[0], LENS_THICKNESS_MM)
     lens_left.apply_translation(
@@ -436,9 +443,14 @@ def _fill_bg_with_dominant(
     if not translucent:
         return Image.fromarray(rgb, mode="RGB")
 
-    # Crystal-clear acetate look: brighter parts more transparent, rim edges slightly more visible
+    # Crystal-clear acetate look: bright plastic body stays very clear (~20-35% alpha),
+    # while darker metal hinges & rim contours stay crisp & visible like real clear glasses.
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-    alpha = np.clip((1.0 - gray * 0.6) * 155.0, 62.0, 138.0).astype(np.uint8)
+    alpha = np.where(
+        gray < 0.55,
+        np.clip((1.0 - gray) * 240.0, 140.0, 215.0),
+        np.clip((1.0 - gray * 0.72) * 185.0, 48.0, 115.0),
+    ).astype(np.uint8)
     rgba_out = np.dstack([rgb, alpha])
     return Image.fromarray(rgba_out, mode="RGBA")
 
@@ -487,8 +499,17 @@ def generate_glb(
     side_img: Image.Image,
     dims: dict,
     mode: str = "extrusion",
+    extra_imgs: list[Image.Image] | None = None,
 ) -> tuple[bytes, list[str]]:
     import trimesh
+
+    if mode == "multiview_ai":
+        from ai_mode import generate_multiview_ai
+
+        front_rgba = remove_bg(front_img)
+        side_rgba = remove_bg(side_img)
+        extra_rgbas = [remove_bg(im) for im in (extra_imgs or [])]
+        return generate_multiview_ai(front_rgba, side_rgba, extra_rgbas, dims)
 
     if mode == "ai":
         from ai_mode import generate_ai

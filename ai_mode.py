@@ -1,12 +1,11 @@
 import io
 import os
 import sys
-import numpy as np
 from PIL import Image
-
 
 _TSR_MODEL = None
 _TSR_DEVICE = None
+_HY3D_PIPE = None
 
 
 def _get_tsr_model():
@@ -39,21 +38,42 @@ def _get_tsr_model():
     return _TSR_MODEL, _TSR_DEVICE
 
 
-def generate_ai(front_rgba: Image.Image, dims: dict) -> tuple[bytes, list[str]]:
-    """
-    Generate 3D mesh from front_rgba using TripoSR (must be cloned in ./TripoSR).
-    Scales output to frame_width_mm (X) and temple_length_mm (Z).
-    """
-    import torch
+def _get_hy3d_pipeline():
+    global _HY3D_PIPE
+    if _HY3D_PIPE is not None:
+        return _HY3D_PIPE
+
+    hy_dir = os.path.join(os.path.dirname(__file__), "Hunyuan3D-2")
+    if os.path.isdir(hy_dir) and hy_dir not in sys.path:
+        sys.path.insert(0, hy_dir)
+
+    try:
+        import torch
+        from hy3dgen.shapegen import Hunyuan3DDiTFlowMatchingPipeline
+    except Exception:
+        raise ValueError(
+            "Hunyuan3D-2mv belum terinstall. Jalankan sel opsional Hunyuan3D-2mv di notebook Colab terlebih dahulu."
+        )
+
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    dtype = torch.float16 if device == "cuda" else torch.float32
+    pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
+        "tencent/Hunyuan3D-2mv",
+        subfolder="hunyuan3d-dit-v2-mv",
+        variant="fp16" if device == "cuda" else None,
+        torch_dtype=dtype,
+    )
+    pipe.to(device)
+    _HY3D_PIPE = pipe
+    return _HY3D_PIPE
+
+
+def _normalize_mesh_to_glb(mesh, dims: dict, warning_msg: str) -> tuple[bytes, list[str]]:
     import trimesh
 
-    model, device = _get_tsr_model()
+    if isinstance(mesh, trimesh.Scene):
+        mesh = mesh.dump(concatenate=True)
 
-    with torch.no_grad():
-        scene_codes = model([front_rgba.convert("RGB")], device=device)
-        meshes = model.extract_mesh(scene_codes, has_vertex_color=True)
-
-    mesh = meshes[0]
     bounds = mesh.bounds
     size = bounds[1] - bounds[0]
     sx = float(dims["frame_width_mm"]) / max(float(size[0]), 1e-4)
@@ -61,7 +81,6 @@ def generate_ai(front_rgba: Image.Image, dims: dict) -> tuple[bytes, list[str]]:
     sy = sx
 
     mesh.apply_scale([sx, sy, sz])
-    # Center X/Y, place front face at Z = 0
     new_bounds = mesh.bounds
     cx = (new_bounds[0][0] + new_bounds[1][0]) / 2.0
     cy = (new_bounds[0][1] + new_bounds[1][1]) / 2.0
@@ -72,4 +91,51 @@ def generate_ai(front_rgba: Image.Image, dims: dict) -> tuple[bytes, list[str]]:
     scene.add_geometry(mesh, node_name="frame", geom_name="frame")
     buf = io.BytesIO()
     scene.export(buf, file_type="glb")
-    return buf.getvalue(), ["Mode AI: lensa tidak terpisah"]
+    return buf.getvalue(), [warning_msg]
+
+
+def generate_ai(front_rgba: Image.Image, dims: dict) -> tuple[bytes, list[str]]:
+    """
+    Generate 3D mesh from front_rgba using TripoSR (must be cloned in ./TripoSR).
+    """
+    import torch
+
+    model, device = _get_tsr_model()
+    with torch.no_grad():
+        scene_codes = model([front_rgba.convert("RGB")], device=device)
+        meshes = model.extract_mesh(scene_codes, has_vertex_color=True)
+
+    return _normalize_mesh_to_glb(meshes[0], dims, "Mode AI (TripoSR): lensa tidak terpisah")
+
+
+def generate_multiview_ai(
+    front_rgba: Image.Image,
+    side_rgba: Image.Image,
+    extra_rgbas: list[Image.Image],
+    dims: dict,
+) -> tuple[bytes, list[str]]:
+    """
+    Generate 3D mesh from multiple views (front, side, plus optional extra angles)
+    using Hunyuan3D-2mv on Colab T4 GPU.
+    """
+    import torch
+
+    pipe = _get_hy3d_pipeline()
+    views: dict[str, Image.Image] = {
+        "front": front_rgba.convert("RGBA"),
+        "left": side_rgba.convert("RGBA"),
+    }
+    if len(extra_rgbas) >= 1:
+        views["right"] = extra_rgbas[0].convert("RGBA")
+    if len(extra_rgbas) >= 2:
+        views["back"] = extra_rgbas[1].convert("RGBA")
+
+    with torch.no_grad():
+        result = pipe(image=views, num_inference_steps=30)
+        mesh = result[0] if isinstance(result, (list, tuple)) else result
+
+    return _normalize_mesh_to_glb(
+        mesh,
+        dims,
+        f"Mode AI Multi-View ({len(views)} sudut): lensa tidak terpisah otomatis; gunakan tombol Material Frame di Try-On jika perlu.",
+    )

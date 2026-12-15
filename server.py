@@ -47,6 +47,7 @@ def health():
 async def generate(
     front_image: UploadFile = File(...),
     side_image: UploadFile = File(...),
+    extra_images: list[UploadFile] = File(default=[]),
     frame_width_mm: float = Form(...),
     lens_width_mm: float = Form(...),
     lens_height_mm: float = Form(...),
@@ -54,8 +55,10 @@ async def generate(
     temple_length_mm: float = Form(...),
     mode: str = Form("extrusion"),
 ):
-    if mode not in ("extrusion", "ai"):
-        raise HTTPException(status_code=400, detail="Mode harus 'extrusion' atau 'ai'.")
+    if mode not in ("extrusion", "ai", "multiview_ai"):
+        raise HTTPException(
+            status_code=400, detail="Mode harus 'extrusion', 'multiview_ai', atau 'ai'."
+        )
 
     dims = {
         "frame_width_mm": frame_width_mm,
@@ -75,6 +78,16 @@ async def generate(
     if len(front_bytes) > MAX_FILE_BYTES or len(side_bytes) > MAX_FILE_BYTES:
         raise HTTPException(status_code=400, detail="Ukuran file maksimal 10 MB.")
 
+    extra_imgs: list[Image.Image] = []
+    for ef in extra_images[:4]:
+        eb = await ef.read()
+        if len(eb) > MAX_FILE_BYTES:
+            raise HTTPException(status_code=400, detail="Ukuran file tambahan maksimal 10 MB.")
+        try:
+            extra_imgs.append(Image.open(io.BytesIO(eb)))
+        except Exception:
+            raise HTTPException(status_code=400, detail="Salah satu foto tambahan tidak valid.")
+
     try:
         front_img = Image.open(io.BytesIO(front_bytes))
         side_img = Image.open(io.BytesIO(side_bytes))
@@ -83,7 +96,7 @@ async def generate(
 
     try:
         glb, warnings = await run_in_threadpool(
-            generate_glb, front_img, side_img, dims, mode
+            generate_glb, front_img, side_img, dims, mode, extra_imgs
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
