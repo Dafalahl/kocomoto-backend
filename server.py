@@ -50,7 +50,6 @@ def health():
 async def _parse_inputs(
     front_image: UploadFile,
     side_image: UploadFile,
-    extra_images: list[UploadFile],
     frame_width_mm: float,
     lens_width_mm: float,
     lens_height_mm: float,
@@ -58,9 +57,9 @@ async def _parse_inputs(
     temple_length_mm: float,
     mode: str,
 ):
-    if mode not in ("extrusion", "ai", "multiview_ai"):
+    if mode != "extrusion":
         raise HTTPException(
-            status_code=400, detail="Mode harus 'extrusion', 'multiview_ai', atau 'ai'."
+            status_code=400, detail="Hanya mode presisi (extrusion) yang didukung."
         )
 
     dims = {
@@ -81,34 +80,19 @@ async def _parse_inputs(
     if len(front_bytes) > MAX_FILE_BYTES or len(side_bytes) > MAX_FILE_BYTES:
         raise HTTPException(status_code=400, detail="Ukuran file maksimal 10 MB.")
 
-    extra_imgs: list[Image.Image] = []
-    for ef in extra_images[:4]:
-        eb = await ef.read()
-        if len(eb) > MAX_FILE_BYTES:
-            raise HTTPException(
-                status_code=400, detail="Ukuran file tambahan maksimal 10 MB."
-            )
-        try:
-            extra_imgs.append(Image.open(io.BytesIO(eb)))
-        except Exception:
-            raise HTTPException(
-                status_code=400, detail="Salah satu foto tambahan tidak valid."
-            )
-
     try:
         front_img = Image.open(io.BytesIO(front_bytes))
         side_img = Image.open(io.BytesIO(side_bytes))
     except Exception:
         raise HTTPException(status_code=400, detail="File gambar tidak valid.")
 
-    return front_img, side_img, dims, extra_imgs
+    return front_img, side_img, dims
 
 
 @app.post("/generate-3d")
 async def generate(
     front_image: UploadFile = File(...),
     side_image: UploadFile = File(...),
-    extra_images: list[UploadFile] = File(default=[]),
     frame_width_mm: float = Form(...),
     lens_width_mm: float = Form(...),
     lens_height_mm: float = Form(...),
@@ -116,10 +100,9 @@ async def generate(
     temple_length_mm: float = Form(...),
     mode: str = Form("extrusion"),
 ):
-    front_img, side_img, dims, extra_imgs = await _parse_inputs(
+    front_img, side_img, dims = await _parse_inputs(
         front_image,
         side_image,
-        extra_images,
         frame_width_mm,
         lens_width_mm,
         lens_height_mm,
@@ -130,7 +113,7 @@ async def generate(
 
     try:
         glb, warnings = await run_in_threadpool(
-            generate_glb, front_img, side_img, dims, mode, extra_imgs
+            generate_glb, front_img, side_img, dims, mode
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -144,9 +127,9 @@ async def generate(
     )
 
 
-def _run_job(job_id: str, front_img, side_img, dims, mode, extra_imgs):
+def _run_job(job_id: str, front_img, side_img, dims, mode):
     try:
-        glb, warnings = generate_glb(front_img, side_img, dims, mode, extra_imgs)
+        glb, warnings = generate_glb(front_img, side_img, dims, mode)
         _JOBS[job_id] = {"status": "done", "glb": glb, "warnings": warnings}
     except Exception as e:
         _JOBS[job_id] = {"status": "error", "error": str(e)}
@@ -157,7 +140,6 @@ async def generate_start(
     background_tasks: BackgroundTasks,
     front_image: UploadFile = File(...),
     side_image: UploadFile = File(...),
-    extra_images: list[UploadFile] = File(default=[]),
     frame_width_mm: float = Form(...),
     lens_width_mm: float = Form(...),
     lens_height_mm: float = Form(...),
@@ -165,10 +147,9 @@ async def generate_start(
     temple_length_mm: float = Form(...),
     mode: str = Form("extrusion"),
 ):
-    front_img, side_img, dims, extra_imgs = await _parse_inputs(
+    front_img, side_img, dims = await _parse_inputs(
         front_image,
         side_image,
-        extra_images,
         frame_width_mm,
         lens_width_mm,
         lens_height_mm,
@@ -177,14 +158,11 @@ async def generate_start(
         mode,
     )
     job_id = str(uuid.uuid4())
-    # Keep at most 10 recent jobs in memory
     if len(_JOBS) > 10:
         oldest = next(iter(_JOBS))
         _JOBS.pop(oldest, None)
     _JOBS[job_id] = {"status": "running"}
-    background_tasks.add_task(
-        _run_job, job_id, front_img, side_img, dims, mode, extra_imgs
-    )
+    background_tasks.add_task(_run_job, job_id, front_img, side_img, dims, mode)
     return {"job_id": job_id}
 
 

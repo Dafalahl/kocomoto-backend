@@ -22,7 +22,7 @@ def release_session():
     _SESSION = None
 
 
-def resize_max(img: Image.Image, max_side: int = 1600) -> Image.Image:
+def resize_max(img: Image.Image, max_side: int = 1024) -> Image.Image:
     w, h = img.size
     longest = max(w, h)
     if longest <= max_side:
@@ -188,13 +188,6 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
 
     frame_mesh = _extrude(frame_poly, FRAME_THICKNESS_MM)
     frame_mesh.apply_translation([0, 0, -FRAME_THICKNESS_MM])
-    # Subdivide & gently round sharp 90-deg edges so Fresnel crystal rim highlights wrap smoothly
-    try:
-        frame_mesh = frame_mesh.subdivide()
-        trimesh.smoothing.filter_taubin(frame_mesh, lamb=0.45, nu=-0.46, iterations=4)
-        frame_mesh.fix_normals()
-    except Exception:
-        pass
 
     lens_left = _extrude(lens_polys[0], LENS_THICKNESS_MM)
     lens_left.apply_translation(
@@ -504,26 +497,11 @@ def generate_glb(
     side_img: Image.Image,
     dims: dict,
     mode: str = "extrusion",
-    extra_imgs: list[Image.Image] | None = None,
 ) -> tuple[bytes, list[str]]:
     import trimesh
 
-    if mode == "multiview_ai":
-        from ai_mode import generate_multiview_ai
-
-        front_rgba = remove_bg(front_img)
-        side_rgba = remove_bg(side_img)
-        extra_rgbas = [remove_bg(im) for im in (extra_imgs or [])]
-        return generate_multiview_ai(front_rgba, side_rgba, extra_rgbas, dims)
-
-    if mode == "ai":
-        from ai_mode import generate_ai
-
-        front_rgba = remove_bg(front_img)
-        return generate_ai(front_rgba, dims)
-
     if mode != "extrusion":
-        raise ValueError("Mode tidak dikenal")
+        raise ValueError("Hanya mode presisi (extrusion) yang didukung.")
 
     warnings: list[str] = []
 
