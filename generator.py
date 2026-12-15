@@ -10,7 +10,10 @@ def get_session():
     if _SESSION is None:
         from rembg import new_session
 
-        _SESSION = new_session("isnet-general-use")
+        try:
+            _SESSION = new_session("birefnet-general")
+        except Exception:
+            _SESSION = new_session("isnet-general-use")
     return _SESSION
 
 
@@ -38,13 +41,16 @@ def remove_bg(img: Image.Image) -> Image.Image:
 
 
 def get_mask(rgba: Image.Image) -> np.ndarray:
-    """Alpha > 127 -> uint8 0/255, followed by morphology close (5x5) and open (3x3)."""
+    """Alpha > 127 -> uint8 0/255, with morphological cleanup and edge smoothing."""
     alpha = np.array(rgba.convert("RGBA"))[:, :, 3]
     mask = np.where(alpha > 127, 255, 0).astype(np.uint8)
     kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
     kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
+    # Light Gaussian blur + re-threshold to smooth jagged pixel staircases
+    mask = cv2.GaussianBlur(mask, (5, 5), 0)
+    mask = np.where(mask > 127, 255, 0).astype(np.uint8)
     return mask
 
 
@@ -197,10 +203,32 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
     }
 
 
+def _smooth_1d(arr: np.ndarray, med_win: int, avg_win: int) -> np.ndarray:
+    """Rolling median followed by moving average to remove notches/steps cleanly."""
+    n = len(arr)
+    if n < 3:
+        return arr.copy()
+
+    # Rolling median (odd window)
+    mw = max(3, min(n if n % 2 == 1 else n - 1, med_win | 1))
+    pad = mw // 2
+    padded = np.pad(arr, (pad, pad), mode="edge")
+    windows = np.lib.stride_tricks.sliding_window_view(padded, mw)
+    med = np.median(windows, axis=1)
+
+    # Moving average smoothing
+    aw = max(3, min(n if n % 2 == 1 else n - 1, avg_win | 1))
+    ap = aw // 2
+    padded2 = np.pad(med, (ap, ap), mode="edge")
+    kernel = np.ones(aw, dtype=np.float64) / aw
+    return np.convolve(padded2, kernel, mode="valid")
+
+
 def _clean_temple_mask(mask_side: np.ndarray) -> tuple[np.ndarray, bool, tuple[int, int, int, int]]:
     """
     Normalize side mask so the front hinge is on the left, strip the tall vertical
-    front rim and any lower second-temple overlap, and return (clean_mask, flipped, crop_bbox).
+    front rim and any lower second-temple overlap, smooth the upper & thickness curves,
+    and return (clean_mask, flipped, crop_bbox).
     """
     ys, xs = np.where(mask_side > 0)
     if len(xs) == 0:
@@ -227,7 +255,8 @@ def _clean_temple_mask(mask_side: np.ndarray) -> tuple[np.ndarray, bool, tuple[i
     sh, sw = sub.shape
 
     # Extract topmost vertical run per column to avoid lower far-temple overlap
-    top_runs: list[tuple[int, int] | None] = [None] * sw
+    raw_tops = np.full(sw, np.nan, dtype=np.float64)
+    raw_thick = np.full(sw, np.nan, dtype=np.float64)
     mid_heights: list[int] = []
     hinge_tops: list[int] = []
 
@@ -235,42 +264,47 @@ def _clean_temple_mask(mask_side: np.ndarray) -> tuple[np.ndarray, bool, tuple[i
         col_ys = np.where(sub[:, col] > 0)[0]
         if len(col_ys) == 0:
             continue
-        # Find where the first contiguous vertical run ends
         splits = np.where(np.diff(col_ys) > 2)[0]
         r_top = int(col_ys[0])
         r_bot = int(col_ys[splits[0]]) if len(splits) > 0 else int(col_ys[-1])
-        top_runs[col] = (r_top, r_bot)
+        raw_tops[col] = float(r_top)
+        raw_thick[col] = float(r_bot - r_top + 1)
         if int(sw * 0.20) <= col <= int(sw * 0.80):
             mid_heights.append(r_bot - r_top + 1)
         if int(sw * 0.16) <= col <= int(sw * 0.30):
             hinge_tops.append(r_top)
 
+    valid_cols = np.where(~np.isnan(raw_tops))[0]
+    if len(valid_cols) < 2:
+        return sub, flipped, (x0, y0, sw, sh)
+
     raw_arm_h = float(np.median(mid_heights)) if mid_heights else float(sh * 0.12)
-    # Clamp arm height to realistic temple thickness (at most 22% of side-view height)
     arm_h = float(np.clip(raw_arm_h, max(3.0, sh * 0.04), max(8.0, sh * 0.22)))
-    hinge_y = float(np.median(hinge_tops)) if hinge_tops else 0.0
+    hinge_y = float(np.median(hinge_tops)) if hinge_tops else float(np.nanmedian(raw_tops))
+
+    # Interpolate any missing columns
+    all_cols = np.arange(sw, dtype=np.float64)
+    interp_tops = np.interp(all_cols, valid_cols, raw_tops[valid_cols])
+    interp_thick = np.interp(all_cols, valid_cols, raw_thick[valid_cols])
+
+    # Clamp front rim zone (first 18%) down to hinge height & clamp thickness outliers
+    front_zone = int(sw * 0.18)
+    interp_tops[:front_zone] = np.maximum(interp_tops[:front_zone], hinge_y - arm_h * 0.2)
+    interp_thick = np.clip(interp_thick, arm_h * 0.6, arm_h * 1.35)
+
+    # Smooth curves to eliminate notches/steps from angled/far-temple overlap
+    med_win = max(5, int(sw * 0.07))
+    avg_win = max(5, int(sw * 0.05))
+    smooth_tops = _smooth_1d(interp_tops, med_win, avg_win)
+    smooth_thick = _smooth_1d(interp_thick, med_win, avg_win)
 
     clean = np.zeros_like(sub)
-    front_zone = int(sw * 0.18)
     for col in range(sw):
-        run = top_runs[col]
-        if run is None:
-            continue
-        r_top, r_bot = run
-        if col < front_zone:
-            # Clip tall vertical front rim down to the temple hinge height
-            top = int(max(r_top, hinge_y - arm_h * 0.25))
-            bot = int(min(r_bot, top + arm_h * 1.35))
-        else:
-            top = r_top
-            bot = int(min(r_bot, r_top + arm_h * 1.45))
+        top = int(round(smooth_tops[col]))
+        bot = int(round(smooth_tops[col] + smooth_thick[col]))
         top = max(0, min(sh - 1, top))
-        bot = max(top, min(sh - 1, bot))
+        bot = max(top + 1, min(sh - 1, bot))
         clean[top : bot + 1, col] = 255
-
-    # Smooth horizontal continuity
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    clean = cv2.morphologyEx(clean, cv2.MORPH_CLOSE, kernel)
 
     # Re-crop tightly around the cleaned temple
     c_ys, c_xs = np.where(clean > 0)
