@@ -196,6 +196,15 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
 
     top_y = float(frame_poly.bounds[3])
 
+    # Detect actual hinge/endpiece height from outermost 8% left & right frame vertices
+    verts = frame_mesh.vertices
+    half_w = float(dims["frame_width_mm"]) / 2.0
+    outer_mask = np.abs(verts[:, 0]) >= (half_w * 0.92)
+    if np.any(outer_mask):
+        hinge_y = float(np.max(verts[outer_mask, 1]))
+    else:
+        hinge_y = top_y - 6.0
+
     return {
         "frame": frame_mesh,
         "lens_left": lens_left,
@@ -203,6 +212,7 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
         "meta": {
             "scale": scale,
             "top_y": top_y,
+            "hinge_y": hinge_y,
             "bbox_px": (x_px, y_px, w_px, h_px),
         },
     }
@@ -350,8 +360,8 @@ def build_temples(
     scale = float(dims["temple_length_mm"]) / float(w_px)
     x_front = float(x_px)
     y_top_px = float(y_px)
-    # Align temple top slightly below front frame peak so it meets the endpiece cleanly
-    top_y = float(front_meta["top_y"]) - 2.0
+    # Align temple top directly to the detected front endpiece/hinge height
+    top_y = float(front_meta.get("hinge_y", float(front_meta["top_y"]) - 5.0))
 
     pts_mm = [
         ((float(px) - x_front) * scale, -(float(py) - y_top_px) * scale + top_y)
@@ -428,7 +438,7 @@ def _fill_bg_with_dominant(
 
     # Crystal-clear acetate look: brighter parts more transparent, rim edges slightly more visible
     gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.float32) / 255.0
-    alpha = np.clip((1.0 - gray * 0.55) * 180.0, 80.0, 165.0).astype(np.uint8)
+    alpha = np.clip((1.0 - gray * 0.6) * 155.0, 62.0, 138.0).astype(np.uint8)
     rgba_out = np.dstack([rgb, alpha])
     return Image.fromarray(rgba_out, mode="RGBA")
 
