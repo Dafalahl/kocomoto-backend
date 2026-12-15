@@ -1,6 +1,6 @@
 import cv2
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageOps
 
 _SESSION = None
 
@@ -10,16 +10,9 @@ def get_session():
     if _SESSION is None:
         from rembg import new_session
 
-        try:
-            _SESSION = new_session("birefnet-general")
-        except Exception:
-            _SESSION = new_session("isnet-general-use")
+        # isnet-general-use (~176MB) is fast and safe on Colab's 12.7GB RAM limit
+        _SESSION = new_session("isnet-general-use")
     return _SESSION
-
-
-def release_session():
-    global _SESSION
-    _SESSION = None
 
 
 def resize_max(img: Image.Image, max_side: int = 1024) -> Image.Image:
@@ -32,13 +25,17 @@ def resize_max(img: Image.Image, max_side: int = 1024) -> Image.Image:
 
 
 def remove_bg(img: Image.Image) -> Image.Image:
-    """Return RGBA. Skip rembg if image already has meaningful transparency (>5% pixels alpha < 10)."""
+    """Return RGBA. Respects EXIF orientation and skips rembg if transparency already exists."""
+    img = ImageOps.exif_transpose(img)
     img = resize_max(img)
-    if img.mode == "RGBA":
-        alpha = np.array(img)[:, :, 3]
-        transparent_ratio = np.mean(alpha < 10)
-        if transparent_ratio > 0.05:
-            return img
+    has_alpha = img.mode in ("RGBA", "LA") or (
+        img.mode == "P" and "transparency" in img.info
+    )
+    if has_alpha:
+        rgba = img.convert("RGBA")
+        alpha = np.array(rgba)[:, :, 3]
+        if float(np.mean(alpha < 10)) > 0.05:
+            return rgba
 
     from rembg import remove
 
@@ -178,11 +175,10 @@ def build_front(mask_front: np.ndarray, dims: dict, warnings: list[str]) -> dict
 
     def _extrude(poly, height: float):
         if poly.geom_type == "MultiPolygon":
-            meshes = [
-                trimesh.creation.extrude_polygon(g, height)
-                for g in poly.geoms
-                if g.area > 1.0
-            ]
+            geoms = [g for g in poly.geoms if g.area > 1.0]
+            if not geoms:
+                geoms = [max(poly.geoms, key=lambda g: g.area)]
+            meshes = [trimesh.creation.extrude_polygon(g, height) for g in geoms]
             return trimesh.util.concatenate(meshes)
         return trimesh.creation.extrude_polygon(poly, height)
 
@@ -274,19 +270,33 @@ def _clean_temple_mask(mask_side: np.ndarray) -> tuple[np.ndarray, bool, tuple[i
     sub = oriented[y0:y1, x0:x1]
     sh, sw = sub.shape
 
-    # Extract topmost vertical run per column to avoid lower far-temple overlap
+    # Track the NEAR/OUTER temple backwards from right (ear tip) to left (front hinge).
+    # In product side photos showing both temples, the far (inner) temple sits higher and
+    # ends earlier, while the near (outer) temple extends furthest right to the ear tip.
     raw_tops = np.full(sw, np.nan, dtype=np.float64)
     raw_thick = np.full(sw, np.nan, dtype=np.float64)
     mid_heights: list[int] = []
     hinge_tops: list[int] = []
 
-    for col in range(sw):
+    prev_center: float | None = None
+    for col in range(sw - 1, -1, -1):
         col_ys = np.where(sub[:, col] > 0)[0]
         if len(col_ys) == 0:
             continue
         splits = np.where(np.diff(col_ys) > 2)[0]
-        r_top = int(col_ys[0])
-        r_bot = int(col_ys[splits[0]]) if len(splits) > 0 else int(col_ys[-1])
+        starts = np.concatenate(([0], splits + 1))
+        ends = np.concatenate((splits, [len(col_ys) - 1]))
+        runs = [(int(col_ys[s]), int(col_ys[e])) for s, e in zip(starts, ends)]
+
+        if prev_center is None:
+            # Start at the rightmost column (near ear tip); pick lowest run if multiple
+            chosen = runs[-1]
+        else:
+            # Pick the run whose center is closest to the previously tracked near temple
+            chosen = min(runs, key=lambda r: abs((r[0] + r[1]) * 0.5 - prev_center))
+
+        r_top, r_bot = chosen
+        prev_center = (r_top + r_bot) * 0.5
         raw_tops[col] = float(r_top)
         raw_thick[col] = float(r_bot - r_top + 1)
         if int(sw * 0.20) <= col <= int(sw * 0.80):
@@ -372,9 +382,13 @@ def build_temples(
         ((float(px) - x_front) * scale, -(float(py) - y_top_px) * scale + top_y)
         for px, py in pts_px
     ]
+    if len(pts_mm) < 3:
+        raise ValueError("Bentuk gagang pada foto samping terlalu kecil/tidak valid.")
     poly = Polygon(pts_mm).buffer(0)
     if poly.geom_type == "MultiPolygon":
         poly = max(poly.geoms, key=lambda g: g.area)
+    if poly.is_empty or poly.area <= 0:
+        raise ValueError("Gagal membentuk geometri gagang dari foto samping.")
 
     mesh = trimesh.creation.extrude_polygon(poly, TEMPLE_THICKNESS_MM)
     rot = trimesh.transformations.rotation_matrix(np.pi / 2.0, [0, 1, 0])

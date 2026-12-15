@@ -1,6 +1,8 @@
 from contextlib import asynccontextmanager
 import io
 import json
+import threading
+import traceback
 import uuid
 
 from fastapi import BackgroundTasks, FastAPI, File, Form, HTTPException, UploadFile
@@ -13,7 +15,8 @@ from generator import generate_glb, get_session
 
 MAX_FILE_BYTES = 10 * 1024 * 1024
 
-# In-memory job store for long-running AI modes (bypasses Cloudflare 100s timeout)
+# Serialize generation to avoid concurrent rembg RAM spikes on Colab Free
+_GEN_LOCK = threading.Lock()
 _JOBS: dict[str, dict] = {}
 
 
@@ -89,6 +92,11 @@ async def _parse_inputs(
     return front_img, side_img, dims
 
 
+def _generate_locked(front_img, side_img, dims, mode):
+    with _GEN_LOCK:
+        return generate_glb(front_img, side_img, dims, mode)
+
+
 @app.post("/generate-3d")
 async def generate(
     front_image: UploadFile = File(...),
@@ -113,11 +121,12 @@ async def generate(
 
     try:
         glb, warnings = await run_in_threadpool(
-            generate_glb, front_img, side_img, dims, mode
+            _generate_locked, front_img, side_img, dims, mode
         )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=f"Gagal membuat model 3D: {e}")
 
     return Response(
@@ -129,9 +138,10 @@ async def generate(
 
 def _run_job(job_id: str, front_img, side_img, dims, mode):
     try:
-        glb, warnings = generate_glb(front_img, side_img, dims, mode)
+        glb, warnings = _generate_locked(front_img, side_img, dims, mode)
         _JOBS[job_id] = {"status": "done", "glb": glb, "warnings": warnings}
     except Exception as e:
+        traceback.print_exc()
         _JOBS[job_id] = {"status": "error", "error": str(e)}
 
 

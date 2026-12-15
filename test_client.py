@@ -14,7 +14,7 @@ def main():
     parser.add_argument("--lh", type=float, default=42.0, help="Lens height (mm)")
     parser.add_argument("--bw", type=float, default=18.0, help="Bridge width (mm)")
     parser.add_argument("--tl", type=float, default=145.0, help="Temple length (mm)")
-    parser.add_argument("--mode", default="extrusion", choices=["extrusion", "ai"])
+    parser.add_argument("--mode", default="extrusion", choices=["extrusion"])
     parser.add_argument("--out", default="output.glb", help="Output file .glb")
     args = parser.parse_args()
 
