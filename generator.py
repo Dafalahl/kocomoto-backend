@@ -17,6 +17,11 @@ def get_session():
     return _SESSION
 
 
+def release_session():
+    global _SESSION
+    _SESSION = None
+
+
 def resize_max(img: Image.Image, max_side: int = 1600) -> Image.Image:
     w, h = img.size
     longest = max(w, h)

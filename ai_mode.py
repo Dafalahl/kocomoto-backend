@@ -43,6 +43,13 @@ def _get_hy3d_pipeline():
     if _HY3D_PIPE is not None:
         return _HY3D_PIPE
 
+    import gc
+    from generator import release_session
+
+    # Free BiRefNet from RAM before loading Hunyuan3D-2mv to avoid 12.7GB Colab OOM
+    release_session()
+    gc.collect()
+
     hy_dir = os.path.join(os.path.dirname(__file__), "Hunyuan3D-2")
     if os.path.isdir(hy_dir) and hy_dir not in sys.path:
         sys.path.insert(0, hy_dir)
@@ -56,6 +63,8 @@ def _get_hy3d_pipeline():
         )
 
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    if device == "cuda":
+        torch.cuda.empty_cache()
     dtype = torch.float16 if device == "cuda" else torch.float32
     pipe = Hunyuan3DDiTFlowMatchingPipeline.from_pretrained(
         "tencent/Hunyuan3D-2mv",
@@ -64,6 +73,9 @@ def _get_hy3d_pipeline():
         torch_dtype=dtype,
     )
     pipe.to(device)
+    gc.collect()
+    if device == "cuda":
+        torch.cuda.empty_cache()
     _HY3D_PIPE = pipe
     return _HY3D_PIPE
 
