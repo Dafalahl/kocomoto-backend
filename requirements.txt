@@ -1,0 +1,11 @@
+fastapi
+uvicorn[standard]
+python-multipart
+rembg[cpu]
+onnxruntime
+opencv-python-headless
+shapely
+trimesh
+mapbox-earcut
+Pillow
+numpy
