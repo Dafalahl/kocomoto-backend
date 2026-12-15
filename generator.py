@@ -428,6 +428,63 @@ def planar_uv(
     return np.column_stack([u_norm, v_norm])
 
 
+def _punch_white_lens_holes(rgba: Image.Image, mask: np.ndarray) -> np.ndarray:
+    """
+    If a front PNG has transparent background outside but solid white/near-white pixels
+    inside the lenses (common in studio product PNGs), punch out interior near-white
+    regions so findContours detects the exact lens hole shapes (e.g. square lenses).
+    """
+    contours, hierarchy = cv2.findContours(
+        mask, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE
+    )
+    if contours and hierarchy is not None:
+        hier = hierarchy[0]
+        outer_idx = max(
+            (i for i in range(len(contours)) if hier[i][3] == -1),
+            key=lambda i: cv2.contourArea(contours[i]),
+            default=None,
+        )
+        if outer_idx is not None:
+            outer_area = cv2.contourArea(contours[outer_idx])
+            existing_holes = [
+                i
+                for i in range(len(contours))
+                if hier[i][3] == outer_idx
+                and cv2.contourArea(contours[i]) > 0.03 * outer_area
+            ]
+            if len(existing_holes) >= 2:
+                return mask
+
+    arr = np.array(rgba.convert("RGBA"))
+    rgb = arr[:, :, :3]
+    # Near-white low-saturation pixels inside the foreground mask are lens glass / studio backdrop
+    hsv = cv2.cvtColor(rgb, cv2.COLOR_RGB2HSV)
+    near_white = (hsv[:, :, 2] >= 225) & (hsv[:, :, 1] <= 30) & (mask > 0)
+    candidate = mask.copy()
+    candidate[near_white] = 0
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    candidate = cv2.morphologyEx(candidate, cv2.MORPH_CLOSE, kernel)
+
+    c2, h2 = cv2.findContours(candidate, cv2.RETR_CCOMP, cv2.CHAIN_APPROX_NONE)
+    if c2 and h2 is not None:
+        hier2 = h2[0]
+        o2 = max(
+            (i for i in range(len(c2)) if hier2[i][3] == -1),
+            key=lambda i: cv2.contourArea(c2[i]),
+            default=None,
+        )
+        if o2 is not None:
+            o2_area = cv2.contourArea(c2[o2])
+            holes2 = [
+                i
+                for i in range(len(c2))
+                if hier2[i][3] == o2 and cv2.contourArea(c2[i]) > 0.03 * o2_area
+            ]
+            if len(holes2) >= 2:
+                return candidate
+    return mask
+
+
 def _is_clear_frame(rgba: Image.Image, mask: np.ndarray) -> bool:
     """Detect crystal/clear/transparent acetate frame (high brightness + low saturation)."""
     arr = np.array(rgba.convert("RGBA"))
@@ -437,7 +494,8 @@ def _is_clear_frame(rgba: Image.Image, mask: np.ndarray) -> bool:
     hsv = cv2.cvtColor(fg_rgb.reshape(-1, 1, 3), cv2.COLOR_RGB2HSV).reshape(-1, 3)
     med_s = float(np.median(hsv[:, 1]))
     med_v = float(np.median(hsv[:, 2]))
-    return med_v >= 165.0 and med_s <= 48.0
+    p25_v = float(np.percentile(hsv[:, 2], 25))
+    return med_v >= 175.0 and p25_v >= 130.0 and med_s <= 42.0
 
 
 def _fill_bg_with_dominant(
@@ -522,6 +580,8 @@ def generate_glb(
     front_rgba = remove_bg(front_img)
     front_mask = get_mask(front_rgba)
     front_rgba, front_mask = crop_to_mask(front_rgba, front_mask)
+    # Punch out opaque white studio lens interiors BEFORE measuring frame color or building contours
+    front_mask = _punch_white_lens_holes(front_rgba, front_mask)
     front_is_clear = _is_clear_frame(front_rgba, front_mask)
     front_tex = _fill_bg_with_dominant(
         front_rgba, front_mask, translucent=front_is_clear
